@@ -1,0 +1,12 @@
+{
+  "id": "worktree-view",
+  "name": "Worktree View",
+  "description": "List a repository's git worktrees, including ones Paseo did not create, and inspect their changes.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/worktrees-panel.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}
