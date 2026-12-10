@@ -1,7 +1,7 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { promisify } from "node:util";
@@ -10,11 +10,15 @@ import {
   type LinkedWorkspace,
   MAX_CHANGED,
   MAX_DIFF_BYTES,
+  MAX_TREE_ENTRIES,
   type Repo,
   type Scope,
+  type TreeEntry,
   type Worktree,
   type fileDiffRpc,
   type listWorktreesRpc,
+  type registerRpc,
+  type treeRpc,
 } from "../shared/worktrees";
 
 const run = promisify(execFile);
@@ -205,6 +209,9 @@ interface RepoSource {
   cwd: string;
   name: string | null;
   current: boolean;
+  projectId: string | null;
+  /** The git common dir. */
+  key: string;
 }
 
 /** The git common dir identifies a repository across all of its worktrees. */
@@ -216,26 +223,38 @@ async function commonDir(cwd: string): Promise<string | null> {
   }
 }
 
-/** The current workspace's repository first, then (scope "host") every registered git project. */
+/**
+ * The current workspace's repository first, then (scope "host") every registered git project,
+ * one entry per repository. Projects are always read so the current repository gets its projectId.
+ */
 async function repoSources(paseo: Paseo, dir: string, scope: Scope): Promise<RepoSource[]> {
-  const candidates: RepoSource[] = [{ cwd: dir, name: null, current: true }];
-  if (scope === "host") {
-    const { projects } = await paseo.projects.list();
-    for (const p of projects) {
-      if (p.projectKind !== "git") continue;
-      candidates.push({ cwd: p.projectRootPath, name: p.projectCustomName || p.projectDisplayName, current: false });
-    }
+  const candidates: Omit<RepoSource, "key">[] = [{ cwd: dir, name: null, current: true, projectId: null }];
+  const { projects } = await paseo.projects.list();
+  for (const p of projects) {
+    if (p.projectKind !== "git") continue;
+    candidates.push({ cwd: p.projectRootPath, name: p.projectCustomName || p.projectDisplayName, current: false, projectId: p.projectId });
   }
   const keys = await mapLimit(candidates, 8, (c) => commonDir(c.cwd));
+  const roots = await mapLimit(candidates, 8, (c) => safeRealpath(c.cwd));
   const byRepo = new Map<string, RepoSource>();
   candidates.forEach((candidate, i) => {
     const key = keys[i];
     if (!key) return;
     const existing = byRepo.get(key);
-    if (!existing) byRepo.set(key, candidate);
-    else if (!existing.name && candidate.name) existing.name = candidate.name;
+    if (!existing) {
+      byRepo.set(key, { ...candidate, key });
+      return;
+    }
+    // Two projects can point into one repository (e.g. one registered on a worktree). Prefer the
+    // project rooted at the main checkout, whose common dir is its own .git.
+    const isMainCheckout = candidate.projectId !== null && dirname(key) === roots[i];
+    if (isMainCheckout || existing.projectId === null) {
+      existing.projectId = candidate.projectId ?? existing.projectId;
+      existing.name = candidate.name ?? existing.name;
+    }
   });
-  return [...byRepo.values()];
+  const repos = [...byRepo.values()];
+  return scope === "host" ? repos : repos.filter((r) => r.current);
 }
 
 async function worktreeEntries(cwd: string) {
@@ -312,18 +331,61 @@ export async function listWorktrees(
     const worktrees = described.slice(offset, offset + entries.length);
     offset += entries.length;
     const root = worktrees[0]?.path ?? source.cwd;
-    return { root, name: source.name ?? basename(root), current: source.current, worktrees, error };
+    return { root, name: source.name ?? basename(root), current: source.current, projectId: source.projectId, worktrees, error };
   });
   const current = repos.filter((r) => r.current);
   const others = repos.filter((r) => !r.current).sort((a, b) => a.name.localeCompare(b.name));
   return { workspaceDirectory: dir, repos: [...current, ...others] };
 }
 
-/** Every worktree path of the current repository and of all registered git projects. */
-async function knownWorktrees(paseo: Paseo, dir: string): Promise<Set<string>> {
-  const sources = await repoSources(paseo, dir, "host");
-  const lists = await mapLimit(sources, 4, (s) => worktreeEntries(s.cwd).catch(() => []));
-  return new Set(lists.flat().map((e) => e.path));
+interface KnownWorktree {
+  path: string;
+  prunable: boolean;
+  projectId: string | null;
+}
+
+// Tree expansion calls the guard once per directory; a short cache keeps that from re-running
+// `git worktree list` over every registered repository each time.
+const knownCache = new Map<string, { at: number; value: Promise<Map<string, KnownWorktree>> }>();
+// Longer than the diff tab's 10 s poll, so polling does not re-walk every repository each time.
+const KNOWN_TTL_MS = 30_000;
+
+/** Every worktree of the current repository and of all registered git projects, by realpath. */
+function knownWorktrees(paseo: Paseo, dir: string): Promise<Map<string, KnownWorktree>> {
+  const cached = knownCache.get(dir);
+  if (cached && Date.now() - cached.at < KNOWN_TTL_MS) return cached.value;
+  const value = (async () => {
+    const sources = await repoSources(paseo, dir, "host");
+    const lists = await mapLimit(sources, 4, async (s) =>
+      (await worktreeEntries(s.cwd).catch(() => [])).map((e) => ({ path: e.path, prunable: e.prunable, projectId: s.projectId })),
+    );
+    return new Map(lists.flat().map((w) => [w.path, w]));
+  })();
+  knownCache.set(dir, { at: Date.now(), value });
+  value.catch(() => knownCache.delete(dir));
+  return value;
+}
+
+const OUTSIDE = "The path must be inside the worktree.";
+
+/**
+ * Resolves a worktree the caller may read and a path inside it. `relative` "" means the root.
+ * The parent's realpath is checked, not the target's: git and the tree show a symlink itself,
+ * never what it points at.
+ */
+async function resolveInWorktree(paseo: Paseo, workspaceId: string, worktree: string, relative: string) {
+  const dir = await workspaceDirectory(paseo, workspaceId);
+  const root = await safeRealpath(worktree);
+  const known = (await knownWorktrees(paseo, dir)).get(root);
+  if (!known) throw new Error("Not a worktree of a registered project.");
+  if (relative === "") return { root, relative: "", known };
+  const normalized = normalize(relative);
+  if (relative.includes("\0") || isAbsolute(normalized) || normalized === ".." || normalized.startsWith(`..${sep}`)) {
+    throw new Error(OUTSIDE);
+  }
+  const parent = await existingRealpath(dirname(join(root, normalized)));
+  if (parent !== root && !parent.startsWith(root + sep)) throw new Error(OUTSIDE);
+  return { root, relative: normalized, known };
 }
 
 /** The nearest existing ancestor's realpath, so deleted files and symlinked dirs are checked too. */
@@ -344,17 +406,8 @@ export async function fileDiff(
   { workspaceId, worktree, file }: RpcInput<typeof fileDiffRpc>,
   { paseo }: PluginHandlerContext,
 ) {
-  const dir = await workspaceDirectory(paseo, workspaceId);
-  const root = await safeRealpath(worktree);
-  if (!(await knownWorktrees(paseo, dir)).has(root)) throw new Error("Not a worktree of a registered project.");
-
-  const relative = normalize(file);
-  if (!file || file.includes("\0") || isAbsolute(relative) || relative === ".." || relative.startsWith(`..${sep}`)) {
-    throw new Error("The file must be a path inside the worktree.");
-  }
-  // Check the parent, not the file: git shows a symlink's target text, never the file it points at.
-  const parent = await existingRealpath(dirname(join(root, relative)));
-  if (parent !== root && !parent.startsWith(root + sep)) throw new Error("The file must be a path inside the worktree.");
+  if (!file) throw new Error(OUTSIDE);
+  const { root, relative } = await resolveInWorktree(paseo, workspaceId, worktree, file);
 
   const status = await git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", relative]);
   const untracked = status.startsWith("??");
@@ -370,4 +423,66 @@ export async function fileDiff(
   }
   const truncated = diff.length > MAX_DIFF_BYTES;
   return { diff: truncated ? diff.slice(0, MAX_DIFF_BYTES) : diff, truncated };
+}
+
+/** `git check-ignore` reads paths on stdin and exits 1 when none is ignored. */
+function ignoredPaths(cwd: string, paths: string[]): Promise<Set<string>> {
+  return new Promise((resolve) => {
+    if (paths.length === 0) return resolve(new Set());
+    const child = spawn("git", ["check-ignore", "-z", "--stdin"], {
+      cwd,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    });
+    let out = "";
+    const timer = setTimeout(() => child.kill(), 10_000);
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+    child.on("error", () => resolve(new Set()));
+    child.on("close", () => {
+      clearTimeout(timer);
+      resolve(new Set(out.split("\0").filter(Boolean)));
+    });
+    child.stdin.end(paths.join("\0"));
+  });
+}
+
+export async function listTree(
+  { workspaceId, worktree, dir }: RpcInput<typeof treeRpc>,
+  { paseo }: PluginHandlerContext,
+) {
+  const { root, relative } = await resolveInWorktree(paseo, workspaceId, worktree, dir);
+  // readdir follows a symlinked directory, so the directory itself must resolve inside the worktree.
+  const target = await realpath(join(root, relative));
+  if (target !== root && !target.startsWith(root + sep)) throw new Error(OUTSIDE);
+  const dirents = await readdir(target, { withFileTypes: true });
+  const visible = dirents.filter((d) => d.name !== ".git");
+  visible.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+  const truncated = visible.length > MAX_TREE_ENTRIES;
+  const shown = visible.slice(0, MAX_TREE_ENTRIES);
+  const paths = shown.map((d) => (relative ? `${relative}/${d.name}` : d.name));
+  const ignored = await ignoredPaths(root, paths);
+  const entries: TreeEntry[] = shown.map((d, i) => ({
+    name: d.name,
+    // A symlinked directory is listed as a file so the tree never walks out of the worktree.
+    type: d.isDirectory() ? "dir" : "file",
+    ignored: ignored.has(paths[i]!),
+  }));
+  return { entries, truncated };
+}
+
+export async function registerWorktree(
+  { workspaceId, worktree }: RpcInput<typeof registerRpc>,
+  { paseo }: PluginHandlerContext,
+) {
+  const { root, known } = await resolveInWorktree(paseo, workspaceId, worktree, "");
+  if (known.prunable) throw new Error("The worktree directory is missing.");
+  if (!known.projectId) throw new Error("This repository is not a Paseo project, so the worktree cannot join one.");
+  const existing = (await linkedWorkspaces(paseo, workspaceId)).get(root);
+  if (existing) return { workspaceId: existing.id, created: false };
+  // The same request `paseo workspace create --isolation local --project <id> --path <dir>` sends.
+  // Paseo records it as a worktree of the project and does not delete the directory on archive.
+  const handle = await paseo.workspaces.create({
+    source: { kind: "directory", path: root, projectId: known.projectId },
+    title: basename(root),
+  });
+  return { workspaceId: handle.id, created: true };
 }

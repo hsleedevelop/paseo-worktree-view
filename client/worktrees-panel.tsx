@@ -1,10 +1,19 @@
 import { type PluginWorkspacePanelProps, useRpc, useTabState, useWorkspaceLayout } from "@getpaseo/plugin/client";
 import { copyText } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { type ReactNode, useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { z } from "zod";
-import { type ChangedFile, type Repo, Scope, type Worktree, listWorktreesRpc } from "../shared/worktrees";
+import {
+  type ChangedFile,
+  MAX_TREE_ENTRIES,
+  type Repo,
+  Scope,
+  type Worktree,
+  listWorktreesRpc,
+  registerRpc,
+  treeRpc,
+} from "../shared/worktrees";
 import { setDiffTarget } from "./diff-target";
 
 const SOURCE_LABEL: Record<Worktree["source"], string> = {
@@ -38,6 +47,8 @@ function makeStyles(theme: Theme) {
     file: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, paddingVertical: 2 },
     filePath: { color: c.foreground, fontSize: 12, flexShrink: 1 },
     deleted: { color: c.foregroundMuted, textDecorationLine: "line-through" as const },
+    ignored: { color: c.foregroundMuted },
+    treeRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 4, paddingVertical: 1 },
     status: { width: 12, fontSize: 12, fontWeight: "600" as const },
     added: { color: c.statusSuccess, fontSize: 12 },
     removed: { color: c.statusDanger, fontSize: 12 },
@@ -84,36 +95,179 @@ function Stats({ additions, deletions, styles }: { additions: number | null; del
   );
 }
 
-function WorktreeRow({
-  worktree: w,
-  currentWorkspaceId,
+function TreeDir({
+  workspaceId,
+  worktree,
+  dir,
+  depth,
   styles,
-  navigation,
+  onOpen,
+}: {
+  workspaceId: string;
+  worktree: string;
+  dir: string;
+  depth: number;
+  styles: Styles;
+  onOpen: (path: string) => void;
+}) {
+  const tree = useRpc(treeRpc);
+  const result = useQuery({
+    queryKey: ["worktrees.tree", workspaceId, worktree, dir],
+    queryFn: () => tree({ workspaceId, worktree, dir }),
+    staleTime: 10_000,
+  });
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const indent = { paddingLeft: depth * 12 };
+
+  if (result.isPending) return <Text style={[styles.muted, indent]}>Loading…</Text>;
+  if (result.isError) return <Text style={[styles.error, indent]}>{result.error.message}</Text>;
+  return (
+    <View>
+      {result.data.entries.map((entry) => {
+        const path = dir ? `${dir}/${entry.name}` : entry.name;
+        const nameStyle = [styles.filePath, entry.ignored ? styles.ignored : null];
+        if (entry.type === "file") {
+          return (
+            <Pressable key={path} accessibilityRole="button" accessibilityLabel={`Open ${path}`} onPress={() => onOpen(path)} style={[styles.treeRow, indent]}>
+              <Text style={styles.muted}> </Text>
+              <Text style={nameStyle} numberOfLines={1}>{entry.name}</Text>
+            </Pressable>
+          );
+        }
+        const isOpen = open[entry.name] ?? false;
+        return (
+          <View key={path}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${isOpen ? "Collapse" : "Expand"} ${path}`}
+              onPress={() => setOpen({ ...open, [entry.name]: !isOpen })}
+              style={[styles.treeRow, indent]}
+            >
+              <Text style={styles.muted}>{isOpen ? "▾" : "▸"}</Text>
+              <Text style={nameStyle} numberOfLines={1}>{entry.name}/</Text>
+            </Pressable>
+            {isOpen ? (
+              <TreeDir workspaceId={workspaceId} worktree={worktree} dir={path} depth={depth + 1} styles={styles} onOpen={onOpen} />
+            ) : null}
+          </View>
+        );
+      })}
+      {result.data.entries.length === 0 ? <Text style={[styles.muted, indent]}>(empty)</Text> : null}
+      {result.data.truncated ? <Text style={[styles.muted, indent]}>…showing the first {MAX_TREE_ENTRIES}</Text> : null}
+    </View>
+  );
+}
+
+function ChangedFiles({
+  worktree: w,
+  styles,
   onOpenFile,
   onDiff,
 }: {
   worktree: Worktree;
+  styles: Styles;
+  onOpenFile: (worktree: Worktree, file: ChangedFile) => void;
+  onDiff: (worktree: Worktree, file: ChangedFile) => void;
+}) {
+  if (w.changedCount === 0) return <Text style={styles.muted}>No changes.</Text>;
+  return (
+    <View>
+      {w.changedFiles.map((file) => (
+        <View key={file.path} style={styles.file}>
+          {/* A deleted file has nothing to open; its diff is the only view. */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={file.status === "D" ? `Diff ${file.path}` : `Open ${file.path}`}
+            onPress={() => (file.status === "D" ? onDiff(w, file) : onOpenFile(w, file))}
+            style={[styles.line, { flex: 1 }]}
+          >
+            <Text style={[styles.status, statusStyle(file.status, styles)]}>{file.status}</Text>
+            <Text style={[styles.filePath, file.status === "D" ? styles.deleted : null]} numberOfLines={1}>
+              {file.path}
+            </Text>
+            <Stats additions={file.additions} deletions={file.deletions} styles={styles} />
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Diff ${file.path}`} onPress={() => onDiff(w, file)} style={styles.button}>
+            <Text style={styles.buttonText}>diff</Text>
+          </Pressable>
+        </View>
+      ))}
+      {w.changedCount > w.changedFiles.length ? (
+        <Text style={styles.muted}>…and {w.changedCount - w.changedFiles.length} more</Text>
+      ) : null}
+    </View>
+  );
+}
+
+/** Adding a worktree writes a workspace record, so it takes a second press to confirm. */
+function RegisterButton({
+  workspaceId,
+  worktree,
+  styles,
+  onDone,
+}: {
+  workspaceId: string;
+  worktree: string;
+  styles: Styles;
+  onDone: () => void;
+}) {
+  const register = useRpc(registerRpc);
+  const mutation = useMutation({ mutationFn: register, onSuccess: onDone });
+  const [confirming, setConfirming] = useState(false);
+  if (mutation.isPending) return <Text style={styles.muted}>Adding…</Text>;
+  if (mutation.isError) return <Text style={styles.error}>Could not add: {mutation.error.message}</Text>;
+  if (mutation.isSuccess) return <Text style={styles.muted}>Added to Paseo.</Text>;
+  if (!confirming) return <Button label="Add to Paseo" styles={styles} onPress={() => setConfirming(true)} />;
+  return (
+    <>
+      <Button label="Confirm: add as workspace" styles={styles} onPress={() => mutation.mutate({ workspaceId, worktree })} />
+      <Button label="Cancel" styles={styles} onPress={() => setConfirming(false)} />
+    </>
+  );
+}
+
+type Mode = "changes" | "files";
+
+function WorktreeRow({
+  worktree: w,
+  currentWorkspaceId,
+  canRegister,
+  styles,
+  navigation,
+  onOpenFile,
+  onOpenPath,
+  onDiff,
+  onChanged,
+}: {
+  worktree: Worktree;
   currentWorkspaceId: string;
+  canRegister: boolean;
   styles: Styles;
   navigation: Navigation;
   onOpenFile: (worktree: Worktree, file: ChangedFile) => void;
+  onOpenPath: (path: string) => void;
   onDiff: (worktree: Worktree, file: ChangedFile) => void;
+  onChanged: () => void;
 }) {
   const isCurrent = w.workspace?.id === currentWorkspaceId;
   const spawnedHere = w.workspace?.parentWorkspaceId === currentWorkspaceId;
   const [expanded, setExpanded] = useState(spawnedHere && w.changedCount > 0);
+  const [mode, setMode] = useState<Mode>("changes");
+  const [copied, setCopied] = useState(false);
   const name = w.isMain ? `${basename(w.path)} (main)` : basename(w.path);
+  const expandable = !w.prunable;
 
   return (
     <View style={[styles.row, isCurrent ? styles.rowCurrent : null]}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${expanded ? "Collapse" : "Expand"} ${name}`}
+        disabled={!expandable}
         onPress={() => setExpanded(!expanded)}
         style={{ gap: 4 }}
       >
         <View style={styles.line}>
-          <Text style={styles.muted}>{w.changedCount > 0 ? (expanded ? "▾" : "▸") : "·"}</Text>
+          <Text style={styles.muted}>{expandable ? (expanded ? "▾" : "▸") : "·"}</Text>
           <Text style={styles.title} numberOfLines={1}>{name}</Text>
         </View>
         <Text style={styles.muted} numberOfLines={1}>
@@ -136,36 +290,42 @@ function WorktreeRow({
       </Pressable>
 
       {w.error ? <Text style={styles.error}>git status failed: {w.error}</Text> : null}
+      {w.prunable ? (
+        <Text style={styles.muted}>
+          This worktree's directory is gone, so there is nothing to open. `git worktree prune` removes the entry.
+        </Text>
+      ) : null}
 
-      {expanded
-        ? w.changedFiles.map((file) => (
-            <View key={file.path} style={styles.file}>
-              {/* A deleted file has nothing to open; its diff is the only view. */}
+      {expanded ? (
+        <>
+          <View style={styles.actions}>
+            {(["changes", "files"] as const).map((value) => (
               <Pressable
+                key={value}
                 accessibilityRole="button"
-                accessibilityLabel={file.status === "D" ? `Diff ${file.path}` : `Open ${file.path}`}
-                onPress={() => (file.status === "D" ? onDiff(w, file) : onOpenFile(w, file))}
-                style={[styles.line, { flex: 1 }]}
+                accessibilityState={{ selected: mode === value }}
+                onPress={() => setMode(value)}
+                style={[styles.button, mode === value ? styles.buttonSelected : null]}
               >
-                <Text style={[styles.status, statusStyle(file.status, styles)]}>{file.status}</Text>
-                <Text style={[styles.filePath, file.status === "D" ? styles.deleted : null]} numberOfLines={1}>
-                  {file.path}
+                <Text style={mode === value ? styles.buttonSelectedText : styles.buttonText}>
+                  {value === "changes" ? `Changes (${w.changedCount})` : "Files"}
                 </Text>
-                <Stats additions={file.additions} deletions={file.deletions} styles={styles} />
               </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Diff ${file.path}`}
-                onPress={() => onDiff(w, file)}
-                style={styles.button}
-              >
-                <Text style={styles.buttonText}>diff</Text>
-              </Pressable>
-            </View>
-          ))
-        : null}
-      {expanded && w.changedCount > w.changedFiles.length ? (
-        <Text style={styles.muted}>…and {w.changedCount - w.changedFiles.length} more</Text>
+            ))}
+          </View>
+          {mode === "changes" ? (
+            <ChangedFiles worktree={w} styles={styles} onOpenFile={onOpenFile} onDiff={onDiff} />
+          ) : (
+            <TreeDir
+              workspaceId={currentWorkspaceId}
+              worktree={w.path}
+              dir=""
+              depth={0}
+              styles={styles}
+              onOpen={(path) => onOpenPath(`${w.path}/${path}`)}
+            />
+          )}
+        </>
       ) : null}
 
       <View style={styles.actions}>
@@ -176,7 +336,19 @@ function WorktreeRow({
             onPress={() => navigation.openWorkspace({ workspaceId: w.workspace!.id })}
           />
         ) : null}
-        <Button label="Copy path" styles={styles} onPress={() => void copyText(w.path)} />
+        {!w.workspace && !w.prunable && canRegister ? (
+          <RegisterButton workspaceId={currentWorkspaceId} worktree={w.path} styles={styles} onDone={onChanged} />
+        ) : null}
+        <Button
+          label={copied ? "Copied" : "Copy path"}
+          styles={styles}
+          onPress={() => {
+            void copyText(w.path).then(() => {
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1500);
+            });
+          }}
+        />
       </View>
     </View>
   );
@@ -209,6 +381,10 @@ export function WorktreesPanel({ workspaceId, theme, navigation, tab }: PluginWo
     queryKey: ["worktrees.list", workspaceId, scope],
     queryFn: () => list({ workspaceId, scope }),
     staleTime: 10_000,
+    // Agents change worktrees while the panel is open. All projects runs git over every
+    // registered repository, so it refreshes less often. Paused while the window is hidden.
+    refetchInterval: scope === "host" ? 60_000 : 15_000,
+    refetchOnWindowFocus: true,
   });
   const [openError, setOpenError] = useState<string | null>(null);
 
@@ -221,8 +397,8 @@ export function WorktreesPanel({ workspaceId, theme, navigation, tab }: PluginWo
     }
   };
   // Paseo's file panel takes absolute paths, including ones outside this workspace.
-  const openFile = (worktree: Worktree, file: ChangedFile) =>
-    open({ panelId: "paseo/file", params: { path: `${worktree.path}/${file.path}` } });
+  const openPath = (path: string) => open({ panelId: "paseo/file", params: { path } });
+  const openFile = (worktree: Worktree, file: ChangedFile) => openPath(`${worktree.path}/${file.path}`);
   // One diff tab per workspace; a new file retargets it (see client/diff-target.ts).
   const openDiff = (worktree: Worktree, file: ChangedFile) => {
     setDiffTarget(workspaceId, { worktree: worktree.path, file: file.path });
@@ -274,10 +450,13 @@ export function WorktreesPanel({ workspaceId, theme, navigation, tab }: PluginWo
               key={w.path}
               worktree={w}
               currentWorkspaceId={workspaceId}
+              canRegister={repo.projectId !== null}
               styles={styles}
               navigation={navigation}
               onOpenFile={openFile}
+              onOpenPath={openPath}
               onDiff={openDiff}
+              onChanged={() => void result.refetch()}
             />
           ))}
         </RepoGroup>

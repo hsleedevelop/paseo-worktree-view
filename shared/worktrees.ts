@@ -59,6 +59,8 @@ export const Repo = z.object({
   name: z.string(),
   /** This repository holds the requesting workspace. */
   current: z.boolean(),
+  /** The Paseo project of this repository; null when it is not registered, so worktrees cannot be added. */
+  projectId: z.string().nullable(),
   worktrees: z.array(Worktree),
   /** Set when `git worktree list` failed for this repository. */
   error: z.string().nullable(),
@@ -76,6 +78,32 @@ export const listWorktreesRpc = defineRpc({
 });
 
 export const MAX_DIFF_BYTES = 512 * 1024;
+export const MAX_TREE_ENTRIES = 2000;
+
+export const TreeEntry = z.object({
+  name: z.string(),
+  type: z.enum(["file", "dir"]),
+  /** Matched by .gitignore; shown dimmed. */
+  ignored: z.boolean(),
+});
+export type TreeEntry = z.infer<typeof TreeEntry>;
+
+export const treeRpc = defineRpc({
+  name: "worktrees.tree",
+  input: z.object({
+    workspaceId: z.string(),
+    worktree: z.string(),
+    /** Relative to the worktree; "" for its root. */
+    dir: z.string(),
+  }),
+  output: z.object({ entries: z.array(TreeEntry), truncated: z.boolean() }),
+});
+
+export const registerRpc = defineRpc({
+  name: "worktrees.register",
+  input: z.object({ workspaceId: z.string(), worktree: z.string() }),
+  output: z.object({ workspaceId: z.string(), created: z.boolean() }),
+});
 
 export const fileDiffRpc = defineRpc({
   name: "worktrees.diff",

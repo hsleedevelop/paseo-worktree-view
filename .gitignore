@@ -3,3 +3,6 @@
 
 node_modules/
 .DS_Store
+
+# Throwaway worktrees (Claude Code convention)
+.claude/worktrees/

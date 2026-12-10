@@ -53,6 +53,8 @@ export function DiffPanel({ workspaceId, theme, tab }: PluginWorkspacePanelProps
     queryKey: ["worktrees.diff", workspaceId, target?.worktree, target?.file],
     queryFn: () => diff({ workspaceId, worktree: target!.worktree, file: target!.file }),
     enabled: target !== null,
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
   });
   const lines = useMemo(() => (result.data?.diff ?? "").replace(/\n$/, "").split("\n"), [result.data]);
 

@@ -1,6 +1,6 @@
 # Worktree View
 
-A [Paseo](https://paseo.sh) plugin that lists a repository's git worktrees, including ones Paseo did not create, and shows each worktree's changed files and per-file diffs. See [OVERVIEW.md](OVERVIEW.md) for what it does and what data it reads.
+A [Paseo](https://paseo.sh) plugin that lists a repository's git worktrees, including ones Paseo did not create, and shows each worktree's files, changes and per-file diffs. See [OVERVIEW.md](OVERVIEW.md) for what it does and what data it reads.
 
 ## Install
 
